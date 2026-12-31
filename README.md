@@ -70,8 +70,12 @@ pi -e npm:pi-diff-view
 ## Development
 
 ```bash
+npm install   # also enables .githooks/commit-msg via prepare
 npm test
 ```
+
+Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/)
+(`feat:`, `fix:`, `chore:`, ...), enforced by the `commit-msg` hook and CI.
 
 ## License
 

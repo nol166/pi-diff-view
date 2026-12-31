@@ -10,6 +10,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Check conventional commits
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            range="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          elif [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            range="${{ github.event.before }}..${{ github.event.after }}"
+          else
+            exit 0
+          fi
+          git log --no-merges --format='%s' "$range" | while IFS= read -r subject; do
+            .githooks/commit-msg --subject "$subject"
+          done
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
