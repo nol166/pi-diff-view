@@ -1,0 +1,45 @@
+{
+  "name": "pi-diff-view",
+  "version": "0.1.0",
+  "description": "Native in-TUI git diff viewer for pi with live split overlay, drag-to-resize, and syntax highlighting",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nol166/pi-diff-view.git"
+  },
+  "homepage": "https://github.com/nol166/pi-diff-view#readme",
+  "bugs": {
+    "url": "https://github.com/nol166/pi-diff-view/issues"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-coding-agent",
+    "pi-extension",
+    "git",
+    "diff",
+    "tui"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/diff-view.ts"
+    ]
+  },
+  "files": [
+    "extensions",
+    "lib",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  }
+}
