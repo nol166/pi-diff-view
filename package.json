@@ -23,11 +23,13 @@
   "pi": {
     "extensions": [
       "./extensions/diff-view.ts"
-    ]
+    ],
+    "image": "./docs/screenshot.png"
   },
   "files": [
     "extensions",
     "lib",
+    "docs",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"

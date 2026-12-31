@@ -4,6 +4,8 @@ Native in-TUI git diff viewer for [pi](https://pi.dev) with a live right-hand sp
 
 Uses 100% native pi APIs (`ctx.ui.custom` overlays, `highlightCode`, `getKeybindings`, and pi's mouse event protocol) — no `herdr`, tmux, or external multiplexer required.
 
+![pi-diff-view in Ghostty](docs/screenshot.png)
+
 ## Features
 
 - **Live split overlay (`/diff split`):** non-capturing right-hand panel (`50%` default width, auto-hidden below 80 columns) that stays open alongside chat and auto-refreshes (debounced) on `edit`, `write`, `bash`, and `turn_end`.
