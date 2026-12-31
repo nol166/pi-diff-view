@@ -4,7 +4,7 @@ Native in-TUI git diff viewer for [pi](https://pi.dev) with a live right-hand sp
 
 Uses 100% native pi APIs (`ctx.ui.custom` overlays, `highlightCode`, `getKeybindings`, and pi's mouse event protocol) — no `herdr`, tmux, or external multiplexer required.
 
-![pi-diff-view in Ghostty](docs/screenshot.png)
+![pi-diff-view in Ghostty](https://raw.githubusercontent.com/nol166/pi-diff-view/main/docs/screenshot.png)
 
 ## Features
 

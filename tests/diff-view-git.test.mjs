@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -181,6 +181,135 @@ test("getRepoSnapshot tracks modified, renamed, deleted, untracked, and binary f
     assert.equal(untrackedDiff.rows[0].kind, "hunk");
     assert.equal(untrackedDiff.rows[1].kind, "add");
     assert.equal(untrackedDiff.rows[untrackedDiff.rows.length - 1].kind, "info");
+    assert.equal(byPath.get("untracked.txt")?.additions, 3);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("getRepoSnapshot and getFileDiff resolve paths from a repository subdirectory", async () => {
+  const dir = makeTempDir();
+  try {
+    initRepo(dir);
+    mkdirSync(join(dir, "sub"));
+    writeFileSync(join(dir, "root.txt"), "one\n", "utf8");
+    writeFileSync(join(dir, "sub", "nested.txt"), "x\n", "utf8");
+    git(dir, "add", ".");
+    git(dir, "commit", "-m", "initial");
+    writeFileSync(join(dir, "root.txt"), "one\ntwo\n", "utf8");
+    writeFileSync(join(dir, "sub", "nested.txt"), "x\ny\n", "utf8");
+    writeFileSync(join(dir, "sub", "untracked.txt"), "new\n", "utf8");
+
+    const sub = join(dir, "sub");
+    const snap = await getRepoSnapshot(sub);
+    assert.equal(snap.isGitRepo, true);
+    assert.deepEqual(snap.files.map((f) => f.path).sort(), ["root.txt", "sub/nested.txt", "sub/untracked.txt"]);
+    assert.equal(snap.totalAdditions, 3);
+
+    for (const file of snap.files) {
+      const diff = await getFileDiff(sub, file);
+      assert.ok(diff.rows.length > 0, `expected diff rows for ${file.path}`);
+      assert.ok(diff.rows.some((r) => r.kind === "add"), `expected added lines for ${file.path}`);
+    }
+    const untracked = snap.files.find((f) => f.path === "sub/untracked.txt");
+    assert.equal(untracked.additions, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("unborn HEAD snapshot and file diff include unstaged working-tree edits", async () => {
+  const dir = makeTempDir();
+  try {
+    initRepo(dir);
+    writeFileSync(join(dir, "a.txt"), "one\ntwo\n", "utf8");
+    git(dir, "add", "a.txt");
+    writeFileSync(join(dir, "a.txt"), "one\ntwo\nthree\n", "utf8");
+
+    const snap = await getRepoSnapshot(dir);
+    assert.equal(snap.isGitRepo, true);
+    assert.equal(snap.files.length, 1);
+    assert.equal(snap.files[0].staged, true);
+    assert.equal(snap.files[0].unstaged, true);
+    assert.equal(snap.files[0].additions, 3);
+    assert.equal(snap.totalAdditions, 3);
+
+    const diff = await getFileDiff(dir, snap.files[0]);
+    assert.equal(diff.rows.filter((r) => r.kind === "add").length, 3);
+    assert.ok(diff.rows.some((r) => r.newText === "three"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("untracked symlinks and directories return info rows instead of throwing", async () => {
+  const dir = makeTempDir();
+  try {
+    initRepo(dir);
+    writeFileSync(join(dir, "base.txt"), "base\n", "utf8");
+    git(dir, "add", "base.txt");
+    git(dir, "commit", "-m", "initial");
+    symlinkSync("base.txt", join(dir, "link-to-file"));
+    symlinkSync("/nonexistent/target", join(dir, "dangling"));
+    symlinkSync(".", join(dir, "link-to-dir"));
+    mkdirSync(join(dir, "nested"));
+    writeFileSync(join(dir, "nested", "deep.txt"), "a\nb\n", "utf8");
+
+    const snap = await getRepoSnapshot(dir);
+    const byPath = new Map(snap.files.map((f) => [f.path, f]));
+    for (const name of ["link-to-file", "dangling", "link-to-dir"]) {
+      const diff = await getFileDiff(dir, byPath.get(name));
+      assert.equal(diff.rows.length, 1);
+      assert.equal(diff.rows[0].kind, "info");
+      assert.match(diff.rows[0].header, /symlink/i);
+    }
+    const deep = byPath.get("nested/deep.txt");
+    assert.equal(deep.additions, 2);
+    const deepDiff = await getFileDiff(dir, deep);
+    assert.equal(deepDiff.rows.filter((r) => r.kind === "add").length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseUnifiedDiff resets hunk state at diff --git boundaries", () => {
+  const patch = [
+    "diff --git a/a.txt b/a.txt",
+    "--- a/a.txt",
+    "+++ b/a.txt",
+    "@@ -1,2 +1,2 @@",
+    " keep",
+    "-old",
+    "+new",
+    "diff --git a/b.txt b/b.txt",
+    "--- /dev/null",
+    "+++ b/b.txt",
+    "@@ -0,0 +1 @@",
+    "+added",
+    "",
+  ].join("\n");
+  const result = parseUnifiedDiff(patch, sampleFile());
+  assert.equal(result.rows.length, 5);
+  assert.deepEqual(result.hunkRowIndices, [0, 3]);
+  assert.equal(result.rows.some((r) => (r.oldText ?? "").includes("a/a.txt") || (r.newText ?? "").includes("b/b.txt")), false);
+});
+
+test("getFileDiff marks oversized git output as truncated instead of failing", async () => {
+  const dir = makeTempDir();
+  try {
+    initRepo(dir);
+    writeFileSync(join(dir, "big.txt"), "base\n", "utf8");
+    git(dir, "add", "big.txt");
+    git(dir, "commit", "-m", "initial");
+    writeFileSync(
+      join(dir, "big.txt"),
+      Array.from({ length: 350000 }, (_, i) => `line ${i} padding padding padding padding`).join("\n") + "\n",
+      "utf8",
+    );
+    const snap = await getRepoSnapshot(dir);
+    const diff = await getFileDiff(dir, snap.files[0], { maxLines: 20 });
+    assert.equal(diff.truncated, true);
+    assert.ok(diff.rows.length > 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
