@@ -469,7 +469,7 @@ export function createDiffViewExtension(deps: DiffViewDeps = {}) {
 
     if (!isHotkeyTaken(DEFAULT_HOTKEY)) {
       pi.registerShortcut(DEFAULT_HOTKEY, {
-        description: "Toggle diff viewer",
+        description: "Open or focus/unfocus diff viewer (h hides, q closes)",
         handler: async (ctx: ExtensionContext) => {
           if (!activeViewer) {
             await openViewer(ctx, "split");

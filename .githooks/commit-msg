@@ -1,0 +1,24 @@
+#!/bin/sh
+# Validate Conventional Commits (https://www.conventionalcommits.org/).
+#
+# Usage:
+#   commit-msg <message-file>        called by git's commit-msg hook
+#   commit-msg --subject "<subject>" called from CI for each commit subject
+
+set -eu
+
+pattern='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9][a-z0-9._/-]*\))?!?: .+'
+
+if [ "${1:-}" = "--subject" ]; then
+  subject=${2:-}
+else
+  subject=$(sed -n '/^[[:space:]]*#/!p' "$1" | sed -n '1p' | sed 's/[[:space:]]*$//')
+fi
+
+if ! printf '%s\n' "$subject" | grep -Eq "$pattern"; then
+  echo "error: commit message must follow Conventional Commits:" >&2
+  echo "  $subject" >&2
+  echo "  expected: <type>(<scope>)!: <description>" >&2
+  echo "  types: feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert" >&2
+  exit 1
+fi
