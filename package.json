@@ -43,5 +43,8 @@
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs"
+  },
+  "allowScripts": {
+    "protobufjs@7.6.6": true
   }
 }
