@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { open, stat } from "node:fs/promises";
+import { lstat, open } from "node:fs/promises";
 import { join } from "node:path";
 import type { ChangedFile, DiffRow, FileDiff, FileStatus, RepoDiffSnapshot, WordSpan } from "./types.ts";
 
@@ -7,11 +7,14 @@ const DEFAULT_MAX_BUFFER = 10 * 1024 * 1024;
 const DEFAULT_MAX_LINES = 2000;
 const MAX_UNTRACKED_BYTES = 1024 * 1024;
 const MAX_LCS_CELLS = 20_000;
+// Git's well-known empty tree object; works even when HEAD is unborn.
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 interface ExecResult {
   stdout: string;
   stderr: string;
   ok: boolean;
+  truncated?: boolean;
 }
 
 function execGit(cwd: string, args: string[], maxBuffer = DEFAULT_MAX_BUFFER): Promise<ExecResult> {
@@ -21,23 +24,36 @@ function execGit(cwd: string, args: string[], maxBuffer = DEFAULT_MAX_BUFFER): P
       args,
       { cwd, maxBuffer, encoding: "utf8", windowsHide: true },
       (error, stdout, stderr) => {
+        const out = typeof stdout === "string" ? stdout : "";
+        const err = typeof stderr === "string" ? stderr : "";
         if (error) {
           resolve({
-            stdout: typeof stdout === "string" ? stdout : "",
-            stderr: typeof stderr === "string" ? stderr : "",
+            stdout: out,
+            stderr: err,
             ok: false,
+            truncated: (error as NodeJS.ErrnoException).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
           });
           return;
         }
-        resolve({ stdout, stderr, ok: true });
+        resolve({ stdout: out, stderr: err, ok: true });
       },
     );
   });
 }
 
+async function getRepoRoot(cwd: string): Promise<string | undefined> {
+  const res = await execGit(cwd, ["rev-parse", "--show-toplevel"]);
+  const root = res.ok ? res.stdout.trim() : "";
+  return root || undefined;
+}
+
 async function hasHeadCommit(cwd: string): Promise<boolean> {
   const res = await execGit(cwd, ["rev-parse", "--verify", "HEAD"]);
   return res.ok;
+}
+
+function infoDiff(file: ChangedFile, header: string): FileDiff {
+  return { file, rows: [{ kind: "info", header }], hunkRowIndices: [], truncated: false };
 }
 
 function statusFromXY(x: string, y: string): FileStatus {
@@ -126,8 +142,11 @@ function applyNumstatZ(output: string, files: Map<string, ChangedFile>): void {
 }
 
 export async function getRepoSnapshot(cwd: string): Promise<RepoDiffSnapshot> {
-  const inside = await execGit(cwd, ["rev-parse", "--is-inside-work-tree"]);
-  if (!inside.ok || inside.stdout.trim() !== "true") {
+  // git status --porcelain emits repo-root-relative paths even from a subdirectory.
+  // Resolve the worktree root once and run every git/filesystem operation against it.
+  const root = await getRepoRoot(cwd);
+  const inside = root ? await execGit(root, ["rev-parse", "--is-inside-work-tree"]) : undefined;
+  if (!root || !inside?.ok || inside.stdout.trim() !== "true") {
     return {
       isGitRepo: false,
       files: [],
@@ -137,16 +156,16 @@ export async function getRepoSnapshot(cwd: string): Promise<RepoDiffSnapshot> {
   }
 
   const [branchRes, hasHead, statusRes] = await Promise.all([
-    execGit(cwd, ["branch", "--show-current"]),
-    hasHeadCommit(cwd),
-    execGit(cwd, ["status", "--porcelain=v1", "-z", "-uall"]),
+    execGit(root, ["branch", "--show-current"]),
+    hasHeadCommit(root),
+    execGit(root, ["status", "--porcelain=v1", "-z", "-uall"]),
   ]);
 
   let branch: string | undefined;
   if (branchRes.ok && branchRes.stdout.trim()) {
     branch = branchRes.stdout.trim();
   } else {
-    const shortHead = await execGit(cwd, ["rev-parse", "--short", "HEAD"]);
+    const shortHead = await execGit(root, ["rev-parse", "--short", "HEAD"]);
     if (shortHead.ok && shortHead.stdout.trim()) {
       branch = shortHead.stdout.trim();
     }
@@ -154,11 +173,24 @@ export async function getRepoSnapshot(cwd: string): Promise<RepoDiffSnapshot> {
 
   const filesMap = parsePorcelainZ(statusRes.ok ? statusRes.stdout : "");
 
-  const numstatArgs = hasHead ? ["diff", "HEAD", "--numstat", "-z"] : ["diff", "--cached", "--numstat", "-z"];
-  const numstatRes = await execGit(cwd, numstatArgs);
-  if (numstatRes.ok) {
+  // Diff against the empty tree on unborn HEAD so staged AND unstaged edits are included.
+  const ref = hasHead ? "HEAD" : EMPTY_TREE;
+  const numstatRes = await execGit(root, ["diff", ref, "--numstat", "-z"]);
+  if (numstatRes.ok || numstatRes.truncated) {
     applyNumstatZ(numstatRes.stdout, filesMap);
   }
+
+  // numstat never includes untracked files; count their lines (bounded) for badge/sidebar stats.
+  await Promise.all(
+    Array.from(filesMap.values(), async (file) => {
+      if (file.status !== "untracked") return;
+      const read = await readUntrackedEntry(root, file.path);
+      if (read.kind !== "file" || !read.buffer || read.buffer.includes(0)) return;
+      const lines = read.buffer.toString("utf8").split(/\r?\n/);
+      if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+      file.additions = lines.length;
+    }),
+  );
 
   const files = Array.from(filesMap.values());
   let totalAdditions = 0;
@@ -343,6 +375,13 @@ export function parseUnifiedDiff(patch: string, file: ChangedFile, maxLines = DE
     const line = lines[idx];
     if (truncated) break;
 
+    // A patch may span multiple file sections (e.g. renamed pathspecs with diff.renames=false).
+    if (line.startsWith("diff --git ")) {
+      if (!flushPending()) break;
+      inHunk = false;
+      continue;
+    }
+
     const hunkMatch = HUNK_HEADER_RE.exec(line);
     if (hunkMatch) {
       if (!flushPending()) break;
@@ -384,20 +423,49 @@ export function parseUnifiedDiff(patch: string, file: ChangedFile, maxLines = DE
   return { file, rows, hunkRowIndices, truncated };
 }
 
-async function readUntrackedDiff(cwd: string, file: ChangedFile, maxLines: number): Promise<FileDiff> {
-  const fullPath = join(cwd, file.path);
-  const info = await stat(fullPath);
-  const readSize = Math.min(info.size, MAX_UNTRACKED_BYTES);
+interface UntrackedEntry {
+  kind: "file" | "symlink" | "directory" | "error";
+  buffer?: Buffer;
+  size?: number;
+}
 
+async function readUntrackedEntry(root: string, filePath: string): Promise<UntrackedEntry> {
+  const fullPath = join(root, filePath);
+  let info;
+  try {
+    info = await lstat(fullPath);
+  } catch {
+    return { kind: "error" };
+  }
+  if (info.isSymbolicLink()) return { kind: "symlink" };
+  if (info.isDirectory()) return { kind: "directory" };
+  if (!info.isFile()) return { kind: "error" };
+
+  const readSize = Math.min(info.size, MAX_UNTRACKED_BYTES);
   const handle = await open(fullPath, "r");
   let buffer: Buffer;
   try {
     buffer = Buffer.allocUnsafe(readSize);
-    await handle.read(buffer, 0, readSize, 0);
+    let total = 0;
+    while (total < readSize) {
+      const { bytesRead } = await handle.read(buffer, total, readSize - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    buffer = buffer.subarray(0, total);
   } finally {
     await handle.close();
   }
+  return { kind: "file", buffer, size: info.size };
+}
 
+async function readUntrackedDiff(root: string, file: ChangedFile, maxLines: number): Promise<FileDiff> {
+  const entry = await readUntrackedEntry(root, file.path);
+  if (entry.kind === "symlink") return infoDiff(file, "Untracked symlink");
+  if (entry.kind === "directory") return infoDiff(file, "Untracked directory");
+  if (entry.kind === "error" || !entry.buffer) return infoDiff(file, "Unable to read untracked file");
+
+  const buffer = entry.buffer;
   if (buffer.includes(0)) {
     return {
       file: { ...file, binary: true },
@@ -413,7 +481,7 @@ async function readUntrackedDiff(cwd: string, file: ChangedFile, maxLines: numbe
     lines.pop();
   }
 
-  let truncated = info.size > MAX_UNTRACKED_BYTES;
+  let truncated = (entry.size ?? 0) > MAX_UNTRACKED_BYTES;
   const rows: DiffRow[] = [{ kind: "hunk", header: `@@ -0,0 +1,${lines.length} @@ (new file)` }];
   const hunkRowIndices = [0];
 
@@ -440,33 +508,26 @@ export async function getFileDiff(
   const maxLines = options?.maxLines ?? DEFAULT_MAX_LINES;
 
   if (file.binary) {
-    return {
-      file,
-      rows: [{ kind: "info", header: "Binary file changed" }],
-      hunkRowIndices: [],
-      truncated: false,
-    };
+    return infoDiff(file, "Binary file changed");
   }
+
+  const root = await getRepoRoot(cwd);
+  if (!root) return infoDiff(file, "Not inside a git repository");
 
   if (file.status === "untracked") {
-    return readUntrackedDiff(cwd, file, maxLines);
+    return readUntrackedDiff(root, file, maxLines);
   }
 
-  const hasHead = await hasHeadCommit(cwd);
+  const hasHead = await hasHeadCommit(root);
   const paths = file.oldPath ? [file.oldPath, file.path] : [file.path];
-  const args = hasHead
-    ? ["diff", "HEAD", "--no-color", "--no-ext-diff", "--", ...paths]
-    : ["diff", "--cached", "--no-color", "--no-ext-diff", "--", ...paths];
+  const args = ["diff", hasHead ? "HEAD" : EMPTY_TREE, "--no-color", "--no-ext-diff", "--", ...paths];
 
-  const res = await execGit(cwd, args);
-  if (!res.ok) {
-    return {
-      file,
-      rows: [{ kind: "info", header: res.stderr.trim() || "Failed to read diff" }],
-      hunkRowIndices: [],
-      truncated: false,
-    };
+  const res = await execGit(root, args);
+  if (!res.ok && !res.truncated) {
+    return infoDiff(file, res.stderr.trim() || "Failed to read diff");
   }
 
-  return parseUnifiedDiff(res.stdout, file, maxLines);
+  const diff = parseUnifiedDiff(res.stdout, file, maxLines);
+  if (res.truncated) diff.truncated = true;
+  return diff;
 }

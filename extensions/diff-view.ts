@@ -11,7 +11,7 @@ import type { FileDiff, PanelMode, RepoDiffSnapshot } from "../lib/diff-view/typ
 export const DEFAULT_HOTKEY = "alt+g";
 const STATUS_KEY = "diff-view";
 const REFRESH_DEBOUNCE_MS = 150;
-const REFRESH_TOOLS = new Set(["edit", "write", "bash"]);
+const REFRESH_TOOLS = new Set(["edit", "write", "bash", "powershell"]);
 
 export interface DiffViewDeps {
   getRepoSnapshot?: (cwd: string) => Promise<RepoDiffSnapshot>;
@@ -114,6 +114,8 @@ export function createDiffViewExtension(deps: DiffViewDeps = {}) {
     let lastCtx: ExtensionContext | undefined = undefined;
     let lastSnapshot: RepoDiffSnapshot | undefined = undefined;
     let closed = false;
+    let openGeneration = 0;
+    let cacheEpoch = 0;
 
     function clearTimer() {
       if (refreshTimer !== undefined) {
@@ -123,6 +125,7 @@ export function createDiffViewExtension(deps: DiffViewDeps = {}) {
     }
 
     function closeViewer() {
+      openGeneration++;
       const done = activeDone;
       const handle = activeHandle;
       activeViewer = undefined;
@@ -230,10 +233,13 @@ export function createDiffViewExtension(deps: DiffViewDeps = {}) {
         return;
       }
 
+      const generation = ++openGeneration;
       lastCtx = ctx;
       const resolved = await resolveDeps(deps);
+      if (closed || generation !== openGeneration) return;
       const cwd = ctx.cwd ?? process.cwd();
       const snapshot = await resolved.getRepoSnapshot(cwd);
+      if (closed || generation !== openGeneration) return;
       lastSnapshot = snapshot;
       updateBadge(ctx, snapshot);
 
@@ -265,6 +271,7 @@ export function createDiffViewExtension(deps: DiffViewDeps = {}) {
         | { diff: FileDiff; width: number; layout: string; theme: unknown; lines: string[] }
         | undefined = undefined;
       activeClearCache = () => {
+        cacheEpoch++;
         diffCache.clear();
         loadingDiffs.clear();
         renderedCache = undefined;
@@ -338,11 +345,13 @@ export function createDiffViewExtension(deps: DiffViewDeps = {}) {
               const cached = diffCache.get(key);
               if (cached) return cached;
               if (!loadingDiffs.has(key)) {
+                const epoch = cacheEpoch;
                 loadingDiffs.add(key);
                 void Promise.resolve(resolved.getFileDiff(cwd, file))
                   .then((loaded) => {
-                    diffCache.set(key, loaded);
                     loadingDiffs.delete(key);
+                    if (epoch !== cacheEpoch) return;
+                    diffCache.set(key, loaded);
                     if (activeViewer && typeof activeViewer.invalidate === "function") {
                       activeViewer.invalidate();
                     }
@@ -352,6 +361,20 @@ export function createDiffViewExtension(deps: DiffViewDeps = {}) {
                   })
                   .catch(() => {
                     loadingDiffs.delete(key);
+                    if (epoch !== cacheEpoch) return;
+                    // Negative cache: avoid re-spawning git/fs calls on every render frame.
+                    diffCache.set(key, {
+                      file,
+                      rows: [{ kind: "info", header: "Failed to read diff" }],
+                      hunkRowIndices: [],
+                      truncated: false,
+                    });
+                    if (activeViewer && typeof activeViewer.invalidate === "function") {
+                      activeViewer.invalidate();
+                    }
+                    if (tui && typeof tui.requestRender === "function") {
+                      tui.requestRender();
+                    }
                   });
               }
               return undefined;
@@ -484,6 +507,7 @@ export function createDiffViewExtension(deps: DiffViewDeps = {}) {
 
     pi.on("session_shutdown", async () => {
       closed = true;
+      openGeneration++;
       clearTimer();
       closeViewer();
       if (lastCtx) {

@@ -35,6 +35,11 @@ function sanitizeText(raw: string): string {
     .replace(CONTROL_CHARS_RE, "");
 }
 
+/** Single-line sanitizer for filenames and branch names (no embedded newlines or escapes). */
+export function sanitizePath(raw: string): string {
+  return stripTerminalSequences(raw).replace(/[\r\n\t\x00-\x1f\x7f-\x9f]/g, " ");
+}
+
 function clampToWidth(text: string, maxWidth: number): string {
   if (maxWidth <= 0) return "";
   if (visibleWidth(text) <= maxWidth) return text;
@@ -333,7 +338,7 @@ export function renderFileSidebar(
     const countsWidth = showCounts ? countsPlain.length + 1 : 0; // leading space
     const pathWidth = Math.max(0, width - prefixPlainWidth - countsWidth);
 
-    const cleanPath = sanitizeText(file.path);
+    const cleanPath = sanitizePath(file.path);
     const pathText = pathWidth > 0 ? clampToWidth(cleanPath, pathWidth) : "";
     const styledPath = selected ? theme.bold(theme.fg("accent", pathText)) : pathText;
 

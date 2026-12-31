@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import "./helpers/pi-resolve.mjs";
 
 const { DiffViewerComponent } = await import("../lib/diff-view/ui.ts");
+const { visibleWidth } = await import("@earendil-works/pi-tui");
 
 function makeSnapshot(paths = ["src/a.ts", "src/b.ts", "src/c.ts"]) {
   return {
@@ -304,4 +305,110 @@ test("split mode supports left-border drag resize and </> keyboard resize", () =
   assert.equal(resized.at(-1), 85);
   for (let i = 0; i < 20; i++) viewer.handleInput("<");
   assert.equal(resized.at(-1), 30);
+});
+
+test("focused setter invalidates cached lines so footer updates on focus change", () => {
+  const { viewer } = makeViewer();
+  viewer.render(100);
+  assert.match(viewer.render(100)[11], /\[files\]/);
+
+  viewer.setFocused(false);
+  assert.equal(viewer.focused, false);
+  assert.match(viewer.render(100)[11], /\[unfocused\]/);
+
+  viewer.focused = true;
+  assert.match(viewer.render(100)[11], /\[files\]/);
+});
+
+test("mouse hit-testing accounts for left border/divider, body bounds, and non-left buttons", () => {
+  const paths = Array.from({ length: 30 }, (_, i) => `file-${i}.ts`);
+  const { viewer } = makeViewer({ snapshot: makeSnapshot(paths) });
+  viewer.render(100);
+  // width 100, split => border x=0, sidebar x=2..29, divider x=30..32, body y=1..10, footer y=11
+
+  assert.equal(viewer.handleMouse({ type: "press", button: "right", x: 5, y: 2 }), undefined);
+  assert.equal(viewer.selectedFileIndex, 0);
+
+  assert.equal(viewer.handleMouse({ type: "press", button: "left", x: 5, y: 11 }), undefined);
+  assert.equal(viewer.selectedFileIndex, 0, "footer click must not select a file");
+
+  assert.equal(viewer.handleMouse({ type: "wheel", x: 5, y: 0, delta: 3 }), undefined);
+  assert.equal(viewer.selectedFileIndex, 0, "header wheel must not navigate");
+
+  viewer.handleMouse({ type: "press", button: "left", x: 29, y: 2 });
+  assert.equal(viewer.paneFocus, "sidebar");
+  assert.equal(viewer.selectedFileIndex, 1, "last sidebar column belongs to sidebar");
+
+  viewer.handleMouse({ type: "press", button: "left", x: 31, y: 2 });
+  assert.equal(viewer.paneFocus, "diff");
+  assert.equal(viewer.selectedFileIndex, 1, "divider click must not select a file");
+
+  viewer.handleMouse({ type: "wheel", button: "left", x: 31, y: 2, delta: 3 });
+  assert.equal(viewer.selectedFileIndex, 1, "divider wheel must not navigate files");
+});
+
+test("hunk navigation maps row indices to rendered lines in unified layout", () => {
+  const file = makeSnapshot(["a.ts"]).files[0];
+  const rows = [];
+  const hunkRowIndices = [];
+  for (let h = 0; h < 3; h++) {
+    hunkRowIndices.push(rows.length);
+    rows.push({ kind: "hunk", header: `@@ -${h * 10 + 1},5 +${h * 10 + 1},5 @@` });
+    for (let i = 0; i < 5; i++) {
+      rows.push({ kind: "change", oldLine: h * 10 + i + 1, newLine: h * 10 + i + 1, oldText: `old ${i}`, newText: `new ${i}` });
+    }
+  }
+  const { viewer } = makeViewer({
+    snapshot: makeSnapshot(["a.ts"]),
+    mode: "full",
+    height: 13,
+    getFileDiff: () => ({ file, rows, hunkRowIndices, truncated: false }),
+  });
+  viewer.layout = "unified";
+  viewer.render(60);
+  viewer.handleInput("]");
+  assert.equal(viewer.diffScrollTop, 11, "hunk headers are at rendered lines 0, 11, 22");
+  viewer.handleInput("]");
+  assert.equal(viewer.diffScrollTop, 22);
+  viewer.handleInput("[");
+  assert.equal(viewer.diffScrollTop, 11);
+});
+
+test("render cache refreshes on height-only terminal resize and header stays within width", () => {
+  const term = { rows: 20, columns: 100 };
+  const viewer = new DiffViewerComponent({
+    snapshot: makeSnapshot(["a.ts"]),
+    mode: "full",
+    theme: { fg: (_c, t) => t, bold: (t) => t },
+    tui: { terminal: term, requestRender() {} },
+  });
+  assert.equal(viewer.render(100).length, 18);
+  term.rows = 40;
+  assert.ok(viewer.render(100).length > 18, "height-only resize must invalidate cached lines");
+
+  for (const width of [10, 12, 20]) {
+    const lines = viewer.render(width);
+    for (const line of lines) {
+      assert.ok(visibleWidth(line) <= width, `header/line overflowed width ${width}: ${visibleWidth(line)}`);
+    }
+  }
+});
+
+test("renderHeader sanitizes escapes and newlines from file paths", () => {
+  const viewer = new DiffViewerComponent({
+    snapshot: {
+      isGitRepo: true,
+      branch: "main",
+      files: [{ path: "evil\x1b[31mRED\x1b[0m\nline2.txt", status: "modified", staged: false, unstaged: true, additions: 1, deletions: 0, binary: false }],
+      totalAdditions: 1,
+      totalDeletions: 0,
+    },
+    mode: "full",
+    theme: { fg: (_c, t) => t, bold: (t) => t },
+    tui: { terminal: { rows: 20, columns: 100 }, requestRender() {} },
+  });
+  const header = viewer.render(100)[0];
+  assert.equal(header.includes("\x1b[31m"), false);
+  assert.equal(header.includes("\n"), false);
+  assert.ok(header.includes("RED line2.txt"));
 });

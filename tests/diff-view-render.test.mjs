@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import "./helpers/pi-resolve.mjs";
 
 const { stripTerminalSequences, visibleWidth } = await import("@earendil-works/pi-tui");
-const { renderDiffPane, renderFileSidebar } = await import("../lib/diff-view/render.ts");
+const { renderDiffPane, renderFileSidebar, sanitizePath } = await import("../lib/diff-view/render.ts");
 
 function makeTheme() {
   const colors = {
@@ -156,4 +156,18 @@ test("renderFileSidebar renders badges, counts, selection, scroll, and respects 
       assert.ok(visibleWidth(line) <= width, `sidebar line exceeded width ${width}: ${visibleWidth(line)}`);
     }
   }
+});
+
+test("sanitizePath strips escapes, newlines, and tabs so sidebar rows stay single-line", () => {
+  const theme = makeTheme();
+  assert.equal(sanitizePath("a\x1b[31mRED\x1b[0m\nline2\tend.txt"), "aRED line2 end.txt");
+  const files = [
+    { path: "line1\nline2\x1b[2J.txt", status: "modified", staged: false, unstaged: true, additions: 1, deletions: 0, binary: false },
+    { path: "b.ts", status: "modified", staged: false, unstaged: true, additions: 1, deletions: 0, binary: false },
+  ];
+  const out = renderFileSidebar(files, 0, 40, 2, 0, theme);
+  assert.equal(out.length, 2);
+  assert.equal(out.join("\n").includes("\x1b[2J"), false);
+  assert.equal(out.every((line) => !line.includes("\n")), true);
+  assert.ok(out[1].includes("b.ts"));
 });

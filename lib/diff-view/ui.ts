@@ -1,7 +1,9 @@
 import type { Component, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { Key, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { sanitizePath } from "./render.ts";
 import type {
   ChangedFile,
+  DiffRow,
   FileDiff,
   PanelMode,
   RepoDiffSnapshot,
@@ -131,7 +133,7 @@ export class DiffViewerComponent implements Component {
   snapshot: RepoDiffSnapshot;
   mode: PanelMode;
   layout: ViewLayout;
-  focused: boolean;
+  private _focused: boolean;
   paneFocus: PaneFocus;
   selectedFileIndex: number;
   diffScrollTop: number;
@@ -158,12 +160,13 @@ export class DiffViewerComponent implements Component {
   private onSelectFile: ((file: ChangedFile, index: number) => void) | undefined;
   private cachedLines: string[] | undefined;
   private cachedWidth: number | undefined;
+  private cachedHeight: number | undefined;
 
   constructor(options: DiffViewerOptions) {
     this.snapshot = options.snapshot;
     this.mode = options.mode ?? "split";
     this.layout = options.layout ?? "auto";
-    this.focused = options.focused ?? true;
+    this._focused = options.focused ?? true;
     this.paneFocus = "sidebar";
     this.selectedFileIndex = 0;
     this.diffScrollTop = 0;
@@ -189,6 +192,17 @@ export class DiffViewerComponent implements Component {
     this.onSelectFile = options.onSelectFile;
     this.cachedLines = undefined;
     this.cachedWidth = undefined;
+    this.cachedHeight = undefined;
+  }
+
+  get focused(): boolean {
+    return this._focused;
+  }
+
+  set focused(value: boolean) {
+    if (this._focused === value) return;
+    this._focused = value;
+    this.redraw();
   }
 
   updateSnapshot(snapshot: RepoDiffSnapshot): void {
@@ -213,14 +227,13 @@ export class DiffViewerComponent implements Component {
   }
 
   setFocused(focused: boolean): void {
-    if (this.focused === focused) return;
     this.focused = focused;
-    this.redraw();
   }
 
   invalidate(): void {
     this.cachedLines = undefined;
     this.cachedWidth = undefined;
+    this.cachedHeight = undefined;
   }
 
   private redraw(): void {
@@ -271,14 +284,27 @@ export class DiffViewerComponent implements Component {
     this.sidebarScrollTop = Math.max(0, Math.min(this.sidebarScrollTop, maxScroll));
   }
 
+  private isSplitLayout(): boolean {
+    return this.layout === "split" || (this.layout === "auto" && this.lastDiffWidth >= 88);
+  }
+
+  private linesForRow(row: DiffRow): number {
+    if (this.isSplitLayout()) return 1;
+    return row.kind === "change" && row.oldText !== undefined && row.newText !== undefined ? 2 : 1;
+  }
+
+  private rowIndexToLine(diff: FileDiff, rowIndex: number): number {
+    let line = 0;
+    for (let i = 0; i < rowIndex && i < diff.rows.length; i++) {
+      line += this.linesForRow(diff.rows[i]);
+    }
+    return line;
+  }
+
   private getDiffLineCount(diff: FileDiff | undefined): number {
     if (!diff) return 0;
-    const isSplit = this.layout === "split" || (this.layout === "auto" && this.lastDiffWidth >= 88);
-    if (isSplit) return diff.rows.length;
     let count = 0;
-    for (const row of diff.rows) {
-      count += row.kind === "change" && row.oldText !== undefined && row.newText !== undefined ? 2 : 1;
-    }
+    for (const row of diff.rows) count += this.linesForRow(row);
     return count;
   }
 
@@ -313,12 +339,13 @@ export class DiffViewerComponent implements Component {
     const diff = this.getCurrentDiff();
     if (!diff || diff.hunkRowIndices.length === 0) return;
     const current = this.diffScrollTop;
+    const hunkLines = diff.hunkRowIndices.map((idx) => this.rowIndexToLine(diff, idx));
     let target: number | undefined;
     if (direction === 1) {
-      target = diff.hunkRowIndices.find((idx) => idx > current);
+      target = hunkLines.find((line) => line > current);
     } else {
-      for (const idx of diff.hunkRowIndices) {
-        if (idx < current) target = idx;
+      for (const line of hunkLines) {
+        if (line < current) target = line;
       }
     }
     if (target !== undefined) {
@@ -490,11 +517,30 @@ export class DiffViewerComponent implements Component {
     }
   }
 
+  private getLayoutWidths(width: number = this.lastWidth) {
+    const safeWidth = Math.max(10, width);
+    const useLeftBorder = this.mode === "split" && safeWidth > 2;
+    const innerWidth = useLeftBorder ? safeWidth - 1 : safeWidth;
+    const sidebarWidth = this.getEffectiveSidebarWidth(safeWidth) > 0
+      ? Math.min(this.getEffectiveSidebarWidth(innerWidth), Math.max(0, innerWidth - 1))
+      : 0;
+    const separator = sidebarWidth > 0 ? " │ " : "";
+    const sepWidth = visibleWidth(separator);
+    const diffWidth = Math.max(1, innerWidth - sidebarWidth - sepWidth);
+    return { safeWidth, useLeftBorder, innerWidth, sidebarWidth, separator, diffWidth };
+  }
+
   handleMouse(event: DiffMouseEvent): TuiMouseEventResult | undefined {
     const x = event.x ?? event.col ?? 0;
     const y = event.y ?? event.row ?? 0;
-    const sidebarWidth = this.getEffectiveSidebarWidth(this.lastWidth);
     const kind = event.type ?? event.action ?? "";
+    const { useLeftBorder, sidebarWidth } = this.getLayoutWidths();
+    const border = useLeftBorder ? 1 : 0;
+    const bodyHeight = this.getBodyHeight();
+    // Rendered line: [leftBorder] [sidebar content] [" │ " divider] [diff content]
+    const inBody = y >= 1 && y <= bodyHeight;
+    const inSidebar = sidebarWidth > 0 && x > border && x <= border + sidebarWidth;
+    const inDivider = sidebarWidth > 0 && x > border + sidebarWidth && x <= border + sidebarWidth + 3;
 
     // Wheel scroll
     const isWheel =
@@ -505,15 +551,16 @@ export class DiffViewerComponent implements Component {
       event.direction !== undefined;
 
     if (isWheel) {
+      if (!inBody) return undefined;
       let delta = event.wheelDelta ?? event.delta ?? 0;
       if (delta === 0) {
         if (event.button === "wheelUp" || event.direction === "up") delta = -WHEEL_SCROLL_STEP;
         else if (event.button === "wheelDown" || event.direction === "down") delta = WHEEL_SCROLL_STEP;
       }
       if (delta !== 0) {
-        if (sidebarWidth > 0 && x < sidebarWidth) {
+        if (inSidebar) {
           this.selectFile(this.selectedFileIndex + (delta > 0 ? 1 : -1));
-        } else {
+        } else if (!inDivider && x > border) {
           this.scrollDiff(delta);
         }
       }
@@ -540,26 +587,26 @@ export class DiffViewerComponent implements Component {
     // Click: start border drag or switch pane and/or select file
     const isClick = kind === "press" || kind === "click" || kind === "down";
     if (!isClick) return undefined;
+    if (event.button !== undefined && event.button !== "left" && event.button !== 0) return undefined;
 
-    if (kind === "press" && this.mode === "split" && x <= 1) {
+    if (kind === "press" && useLeftBorder && x === 0) {
       this.draggingBorder = true;
       this.invalidate();
       this.requestRender();
       return { handled: true, capture: true, render: true };
     }
 
+    if (!inBody) return undefined;
     this.focused = true;
-    if (sidebarWidth > 0 && x < sidebarWidth) {
+    if (inSidebar) {
       this.paneFocus = "sidebar";
       // Row 0 is the header
       const bodyRow = y - 1;
-      if (bodyRow >= 0) {
-        const targetIndex = this.sidebarScrollTop + bodyRow;
-        if (targetIndex >= 0 && targetIndex < this.snapshot.files.length) {
-          this.selectFile(targetIndex);
-        }
+      const targetIndex = this.sidebarScrollTop + bodyRow;
+      if (targetIndex >= 0 && targetIndex < this.snapshot.files.length) {
+        this.selectFile(targetIndex);
       }
-    } else {
+    } else if (x > border) {
       this.paneFocus = "diff";
     }
     this.invalidate();
@@ -568,16 +615,16 @@ export class DiffViewerComponent implements Component {
   }
 
   private renderHeader(width: number): string {
-    const branch = this.snapshot.branch ? `(${this.snapshot.branch})` : "";
+    const branch = this.snapshot.branch ? `(${sanitizePath(this.snapshot.branch)})` : "";
     const count = this.snapshot.files.length;
     const stats = `+${this.snapshot.totalAdditions} -${this.snapshot.totalDeletions}`;
     const current = this.getCurrentFile();
-    const fileLabel = current ? ` · ${current.path}` : "";
+    const fileLabel = current ? ` · ${sanitizePath(current.path)}` : "";
     const right = ` ${this.layout} | ${this.mode} `;
     const left = ` diff-view ${branch} ${count} file${count === 1 ? "" : "s"} ${stats}${fileLabel}`;
     const availLeft = Math.max(0, width - visibleWidth(right));
     const header = padRight(left, availLeft) + right;
-    return this.theme?.bold ? this.theme.bold(header) : header;
+    return padRight(this.theme?.bold ? this.theme.bold(header) : header, width);
   }
 
   private renderFooter(width: number): string {
@@ -589,29 +636,20 @@ export class DiffViewerComponent implements Component {
   }
 
   render(width: number): string[] {
-    const safeWidth = Math.max(10, width);
+    const bodyHeight = this.getBodyHeight();
+    const { safeWidth, useLeftBorder, innerWidth, sidebarWidth, separator, diffWidth } = this.getLayoutWidths(width);
     this.lastWidth = safeWidth;
+    this.lastDiffWidth = diffWidth;
 
-    if (this.cachedLines && this.cachedWidth === safeWidth) {
+    if (this.cachedLines && this.cachedWidth === safeWidth && this.cachedHeight === bodyHeight) {
       return this.cachedLines;
     }
 
-    const useLeftBorder = this.mode === "split" && safeWidth > 2;
     const borderGlyph = this.draggingBorder ? "┃" : "│";
     const borderColor = this.draggingBorder ? "accent" : "border";
     const leftBorder = useLeftBorder
       ? (this.theme?.fg ? this.theme.fg(borderColor, borderGlyph) : borderGlyph)
       : "";
-    const innerWidth = useLeftBorder ? safeWidth - 1 : safeWidth;
-
-    const bodyHeight = this.getBodyHeight();
-    const sidebarWidth = this.getEffectiveSidebarWidth(safeWidth) > 0
-      ? Math.min(this.getEffectiveSidebarWidth(innerWidth), Math.max(0, innerWidth - 1))
-      : 0;
-    const separator = sidebarWidth > 0 ? " │ " : "";
-    const sepWidth = visibleWidth(separator);
-    const diffWidth = Math.max(1, innerWidth - sidebarWidth - sepWidth);
-    this.lastDiffWidth = diffWidth;
 
     const diff = this.getCurrentDiff();
     const diffLines = this.renderDiffPaneFn(diff, {
@@ -650,6 +688,7 @@ export class DiffViewerComponent implements Component {
 
     this.cachedLines = lines;
     this.cachedWidth = safeWidth;
+    this.cachedHeight = bodyHeight;
     return lines;
   }
 }

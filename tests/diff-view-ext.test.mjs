@@ -319,3 +319,223 @@ test("debounced refresh updates status and pushes snapshots for edit/write/bash/
   await openPromise;
   assert.deepEqual(h.statuses.at(-1), { key: "diff-view", text: undefined });
 });
+
+test("powershell tool_result schedules a debounced refresh", async () => {
+  const h = makeHarness();
+  const openPromise = h.commands.get("diff").handler("", h.ctx);
+  await flush();
+  const updated = makeSnapshot({ totalAdditions: 55 });
+  h.setSnapshot(updated);
+  await h.events.get("tool_result")({ toolName: "powershell" }, h.ctx);
+  await flush(200);
+  assert.equal(h.pushedSnapshots.length, 1);
+  assert.equal(h.statuses.at(-1).text, "diff: 1 +55 -3");
+  await h.commands.get("diff").handler("close", h.ctx);
+  await openPromise;
+});
+
+test("/diff close and session_shutdown during in-flight openViewer cancel the open", async () => {
+  for (const cancel of ["close", "shutdown"]) {
+    let resolveSnapshot;
+    const snapshotPromise = new Promise((resolve) => {
+      resolveSnapshot = resolve;
+    });
+    const customs = [];
+    const statuses = [];
+    const commands = new Map();
+    const events = new Map();
+    const pi = {
+      registerCommand(name, reg) {
+        commands.set(name, reg);
+      },
+      registerShortcut() {},
+      on(event, handler) {
+        events.set(event, handler);
+      },
+    };
+    const ctx = {
+      mode: "tui",
+      cwd: "/tmp/repo",
+      ui: {
+        notify() {},
+        setStatus(k, v) {
+          statuses.push(v);
+        },
+        setWidget() {},
+        custom(factory, options) {
+          const rec = { options };
+          factory({}, {}, { getResolvedBindings: () => ({}) }, () => {});
+          options.onHandle?.({ hide() {}, isHidden: () => false, isFocused: () => true });
+          customs.push(rec);
+          return new Promise(() => {});
+        },
+      },
+    };
+    createDiffViewExtension({
+      getRepoSnapshot: () => snapshotPromise,
+      getFileDiff: async (_cwd, file) => ({ file, rows: [], hunkRowIndices: [], truncated: false }),
+      DiffViewerComponent: class {
+        render() {
+          return [];
+        }
+        invalidate() {}
+      },
+      renderDiffPane: () => [],
+      renderFileSidebar: () => [],
+    })(pi);
+
+    const open = commands.get("diff").handler("", ctx);
+    await flush(5);
+    if (cancel === "close") await commands.get("diff").handler("close", ctx);
+    else await events.get("session_shutdown")({}, ctx);
+    resolveSnapshot(makeSnapshot());
+    await open;
+    await flush(10);
+    assert.equal(customs.length, 0, `${cancel} should cancel the in-flight open`);
+    if (cancel === "shutdown") assert.equal(statuses.at(-1), undefined);
+  }
+});
+
+test("rapid /diff then /diff full with out-of-order snapshots keeps the latest viewer", async () => {
+  let call = 0;
+  const customs = [];
+  const commands = new Map();
+  const pi = {
+    registerCommand(name, reg) {
+      commands.set(name, reg);
+    },
+    registerShortcut() {},
+    on() {},
+  };
+  const ctx = {
+    mode: "tui",
+    cwd: "/tmp/repo",
+    ui: {
+      notify() {},
+      setStatus() {},
+      setWidget() {},
+      custom(factory, options) {
+        const rec = { options, hidden: false };
+        factory({}, {}, { getResolvedBindings: () => ({}) }, () => {});
+        options.onHandle?.({ hide() { rec.hidden = true; }, isHidden: () => false, isFocused: () => true });
+        customs.push(rec);
+        return new Promise(() => {});
+      },
+    },
+  };
+  createDiffViewExtension({
+    getRepoSnapshot: async () => {
+      const mine = ++call;
+      await flush(mine === 1 ? 60 : 5);
+      return makeSnapshot();
+    },
+    getFileDiff: async (_cwd, file) => ({ file, rows: [], hunkRowIndices: [], truncated: false }),
+    DiffViewerComponent: class {
+      render() {
+        return [];
+      }
+      invalidate() {}
+    },
+    renderDiffPane: () => [],
+    renderFileSidebar: () => [],
+  })(pi);
+
+  const p1 = commands.get("diff").handler("", ctx);
+  await flush(10);
+  const p2 = commands.get("diff").handler("full", ctx);
+  await Promise.all([p1, p2]);
+  await flush(80);
+  assert.equal(customs.length, 1);
+  assert.equal(customs[0].hidden, false);
+});
+
+test("stale getFileDiff does not overwrite a fresh cache entry after refresh", async () => {
+  let loadNum = 0;
+  const file = makeSnapshot().files[0];
+  let viewer;
+  const commands = new Map();
+  const pi = {
+    registerCommand(name, reg) {
+      commands.set(name, reg);
+    },
+    registerShortcut() {},
+    on() {},
+  };
+  const ctx = {
+    mode: "tui",
+    cwd: "/tmp/repo",
+    ui: {
+      notify() {},
+      setStatus() {},
+      setWidget() {},
+      custom(factory, options) {
+        viewer = factory({ requestRender() {} }, {}, {}, () => {});
+        options.onHandle?.({ hide() {}, isHidden: () => false, isFocused: () => true });
+        return new Promise(() => {});
+      },
+    },
+  };
+  createDiffViewExtension({
+    getRepoSnapshot: async () => makeSnapshot(),
+    getFileDiff: async () => {
+      const mine = ++loadNum;
+      await flush(mine === 1 ? 80 : 10);
+      return { file, rows: [{ kind: "info", header: mine === 1 ? "STALE" : "FRESH" }], hunkRowIndices: [], truncated: false };
+    },
+    renderDiffPane: () => [],
+    renderFileSidebar: () => [],
+  })(pi);
+  await commands.get("diff").handler("", ctx);
+  viewer.getFileDiff(file);
+  await flush(10);
+  viewer.onRefresh();
+  await flush(40);
+  assert.equal(viewer.getFileDiff(file)?.rows[0].header, "FRESH");
+  await flush(100);
+  assert.equal(viewer.getFileDiff(file)?.rows[0].header, "FRESH");
+});
+
+test("failed getFileDiff is negatively cached instead of retried on every render", async () => {
+  let loads = 0;
+  const file = makeSnapshot().files[0];
+  let viewer;
+  const commands = new Map();
+  const pi = {
+    registerCommand(name, reg) {
+      commands.set(name, reg);
+    },
+    registerShortcut() {},
+    on() {},
+  };
+  const ctx = {
+    mode: "tui",
+    cwd: "/tmp/repo",
+    ui: {
+      notify() {},
+      setStatus() {},
+      setWidget() {},
+      custom(factory, options) {
+        viewer = factory({ requestRender() {} }, {}, {}, () => {});
+        options.onHandle?.({ hide() {}, isHidden: () => false, isFocused: () => true });
+        return new Promise(() => {});
+      },
+    },
+  };
+  createDiffViewExtension({
+    getRepoSnapshot: async () => makeSnapshot(),
+    getFileDiff: async () => {
+      loads++;
+      throw new Error("EISDIR");
+    },
+    renderDiffPane: () => [],
+    renderFileSidebar: () => [],
+  })(pi);
+  await commands.get("diff").handler("", ctx);
+  assert.equal(viewer.getFileDiff(file), undefined);
+  await flush(10);
+  for (let i = 0; i < 5; i++) {
+    const cached = viewer.getFileDiff(file);
+    assert.equal(cached.rows[0].kind, "info");
+  }
+  assert.equal(loads, 1);
+});
