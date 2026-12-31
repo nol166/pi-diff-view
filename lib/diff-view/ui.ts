@@ -77,6 +77,10 @@ const DEFAULT_SIDEBAR_WIDTH = 28;
 const DEFAULT_HEIGHT = 24;
 const WHEEL_SCROLL_STEP = 3;
 
+function clampSplitWidth(percent: number): number {
+  return Math.max(30, Math.min(85, Math.round(percent)));
+}
+
 function padRight(line: string, width: number): string {
   const truncated = truncateToWidth(line, width);
   const missing = width - visibleWidth(truncated);
@@ -179,7 +183,7 @@ export class DiffViewerComponent implements Component {
     this.onHide = options.onHide;
     this.onUnfocus = options.onUnfocus;
     this.onToggleMode = options.onToggleMode;
-    this.splitWidthPercent = Math.max(30, Math.min(85, Math.round(options.splitWidthPercent ?? 50)));
+    this.splitWidthPercent = clampSplitWidth(options.splitWidthPercent ?? 50);
     this.onResizeSplit = options.onResizeSplit;
     this.onRefresh = options.onRefresh;
     this.onSelectFile = options.onSelectFile;
@@ -199,27 +203,29 @@ export class DiffViewerComponent implements Component {
     }
     this.clampSidebarScroll();
     this.clampDiffScroll();
-    this.invalidate();
-    this.requestRender();
+    this.redraw();
   }
 
   setMode(mode: PanelMode): void {
     if (this.mode === mode) return;
     this.mode = mode;
-    this.invalidate();
-    this.requestRender();
+    this.redraw();
   }
 
   setFocused(focused: boolean): void {
     if (this.focused === focused) return;
     this.focused = focused;
-    this.invalidate();
-    this.requestRender();
+    this.redraw();
   }
 
   invalidate(): void {
     this.cachedLines = undefined;
     this.cachedWidth = undefined;
+  }
+
+  private redraw(): void {
+    this.invalidate();
+    this.requestRender();
   }
 
   isSidebarVisible(width: number = this.lastWidth): boolean {
@@ -294,57 +300,46 @@ export class DiffViewerComponent implements Component {
     this.clampSidebarScroll();
     const file = this.snapshot.files[clamped];
     if (file) this.onSelectFile?.(file, clamped);
-    this.invalidate();
-    this.requestRender();
+    this.redraw();
   }
 
   private scrollDiff(delta: number): void {
     this.diffScrollTop += delta;
     this.clampDiffScroll();
-    this.invalidate();
-    this.requestRender();
+    this.redraw();
   }
 
   private jumpToHunk(direction: 1 | -1): void {
     const diff = this.getCurrentDiff();
     if (!diff || diff.hunkRowIndices.length === 0) return;
     const current = this.diffScrollTop;
+    let target: number | undefined;
     if (direction === 1) {
-      const next = diff.hunkRowIndices.find((idx) => idx > current);
-      if (next !== undefined) {
-        this.diffScrollTop = next;
-        this.clampDiffScroll();
-        this.invalidate();
-        this.requestRender();
-      }
+      target = diff.hunkRowIndices.find((idx) => idx > current);
     } else {
-      let prev: number | undefined;
       for (const idx of diff.hunkRowIndices) {
-        if (idx < current) prev = idx;
+        if (idx < current) target = idx;
       }
-      if (prev !== undefined) {
-        this.diffScrollTop = prev;
-        this.clampDiffScroll();
-        this.invalidate();
-        this.requestRender();
-      }
+    }
+    if (target !== undefined) {
+      this.diffScrollTop = target;
+      this.clampDiffScroll();
+      this.redraw();
     }
   }
 
   private resizeSplit(nextPercent: number): void {
-    const clamped = Math.max(30, Math.min(85, Math.round(nextPercent)));
+    const clamped = clampSplitWidth(nextPercent);
     if (clamped === this.splitWidthPercent) return;
     this.splitWidthPercent = clamped;
     this.onResizeSplit?.(clamped);
-    this.invalidate();
-    this.requestRender();
+    this.redraw();
   }
 
   private cycleLayout(): void {
     const idx = LAYOUT_ORDER.indexOf(this.layout);
     this.layout = LAYOUT_ORDER[(idx + 1) % LAYOUT_ORDER.length];
-    this.invalidate();
-    this.requestRender();
+    this.redraw();
   }
 
   private requestRender(): void {
@@ -457,11 +452,9 @@ export class DiffViewerComponent implements Component {
       return;
     }
     if (data === "G") {
-      const diff = this.getCurrentDiff();
-      const rowCount = diff ? diff.rows.length : 0;
+      const rowCount = this.getDiffLineCount(this.getCurrentDiff());
       this.diffScrollTop = Math.max(0, rowCount - this.getBodyHeight());
-      this.invalidate();
-      this.requestRender();
+      this.redraw();
       return;
     }
 

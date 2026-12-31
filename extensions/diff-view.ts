@@ -29,6 +29,10 @@ export function formatStatus(snapshot: RepoDiffSnapshot): string | undefined {
   return `diff: ${count} +${snapshot.totalAdditions} -${snapshot.totalDeletions}`;
 }
 
+function clampSplitWidth(percent: number): number {
+  return Math.max(30, Math.min(85, Math.round(percent)));
+}
+
 export function getOverlayOptions(mode: PanelMode, splitWidthPercent = 50): OverlayOptions {
   if (mode === "full") {
     return {
@@ -38,10 +42,9 @@ export function getOverlayOptions(mode: PanelMode, splitWidthPercent = 50): Over
       nonCapturing: false,
     };
   }
-  const clamped = Math.max(30, Math.min(85, Math.round(splitWidthPercent)));
   return {
     anchor: "top-right",
-    width: `${clamped}%`,
+    width: `${clampSplitWidth(splitWidthPercent)}%`,
     maxHeight: "100%",
     margin: { top: 0, right: 0, bottom: 6, left: 0 },
     nonCapturing: true,
@@ -133,6 +136,24 @@ export function createDiffViewExtension(deps: DiffViewDeps = {}) {
       if (done) {
         done(undefined);
       }
+    }
+
+    function hideViewer(ctx?: ExtensionContext) {
+      if (activeHandle && typeof activeHandle.setHidden === "function") {
+        activeHandle.unfocus?.();
+        activeHandle.setHidden(true);
+      }
+      activeViewer?.setFocused?.(false);
+      if (ctx) updateBadge(ctx, lastSnapshot);
+    }
+
+    function unhideAndFocus(ctx?: ExtensionContext) {
+      if (activeHandle?.isHidden?.()) {
+        activeHandle.setHidden(false);
+      }
+      activeHandle?.focus?.();
+      activeViewer?.setFocused?.(true);
+      if (ctx) updateBadge(ctx, lastSnapshot);
     }
 
     function updateBadge(ctx: ExtensionContext, snapshot: RepoDiffSnapshot | undefined) {
@@ -240,9 +261,13 @@ export function createDiffViewExtension(deps: DiffViewDeps = {}) {
       };
       const diffCache = new Map<string, FileDiff>();
       const loadingDiffs = new Set<string>();
+      let renderedCache:
+        | { diff: FileDiff; width: number; layout: string; theme: unknown; lines: string[] }
+        | undefined = undefined;
       activeClearCache = () => {
         diffCache.clear();
         loadingDiffs.clear();
+        renderedCache = undefined;
       };
       const getCacheKey = (file: RepoDiffSnapshot["files"][number]) =>
         `${file.status}:${file.oldPath ?? ""}:${file.path}:${file.staged ? 1 : 0}:${file.unstaged ? 1 : 0}`;
@@ -265,12 +290,27 @@ export function createDiffViewExtension(deps: DiffViewDeps = {}) {
             if (!diff) {
               return ["".padEnd(Math.max(0, opts.width))];
             }
-            const allLines = resolved.renderDiffPane(diff, {
-              width: opts.width,
-              layout: opts.layout,
-              theme: opts.theme ?? theme,
-            });
-            return allLines.slice(opts.scrollTop, opts.scrollTop + opts.height);
+            const activeTheme = opts.theme ?? theme;
+            if (
+              !renderedCache ||
+              renderedCache.diff !== diff ||
+              renderedCache.width !== opts.width ||
+              renderedCache.layout !== opts.layout ||
+              renderedCache.theme !== activeTheme
+            ) {
+              renderedCache = {
+                diff,
+                width: opts.width,
+                layout: opts.layout,
+                theme: activeTheme,
+                lines: resolved.renderDiffPane(diff, {
+                  width: opts.width,
+                  layout: opts.layout,
+                  theme: activeTheme,
+                }),
+              };
+            }
+            return renderedCache.lines.slice(opts.scrollTop, opts.scrollTop + opts.height);
           };
 
           const renderSidebarAdapter = (files: RepoDiffSnapshot["files"], opts: any): string[] => {
@@ -320,40 +360,24 @@ export function createDiffViewExtension(deps: DiffViewDeps = {}) {
             renderFileSidebar: renderSidebarAdapter,
             onClose: finish,
             done: finish,
-            onHide() {
-              if (activeHandle && typeof activeHandle.setHidden === "function") {
-                activeHandle.unfocus?.();
-                activeHandle.setHidden(true);
-              }
-              activeViewer?.setFocused?.(false);
-              if (lastCtx) updateBadge(lastCtx, lastSnapshot);
-            },
+            onHide: () => hideViewer(lastCtx),
             onUnfocus() {
-              if (activeHandle && typeof activeHandle.unfocus === "function") {
-                activeHandle.unfocus();
-              }
+              activeHandle?.unfocus?.();
               activeViewer?.setFocused?.(false);
             },
             onToggleMode(nextMode: PanelMode) {
               activeMode = nextMode;
               syncOverlayOptions();
-              if (activeHandle && typeof activeHandle.focus === "function") {
-                activeHandle.focus();
-              }
-              activeViewer?.setFocused?.(true);
+              unhideAndFocus();
               tui?.requestRender?.();
             },
-            onModeChange(nextMode: PanelMode) {
-              activeMode = nextMode;
-              syncOverlayOptions();
-            },
             onResizeSplit(nextPercent: number) {
-              splitWidthPercent = Math.max(30, Math.min(85, Math.round(nextPercent)));
+              splitWidthPercent = clampSplitWidth(nextPercent);
               syncOverlayOptions();
               tui?.requestRender?.();
             },
             onRefresh: () => {
-              diffCache.clear();
+              activeClearCache?.();
               void refreshNow(ctx);
             },
           });
@@ -377,20 +401,12 @@ export function createDiffViewExtension(deps: DiffViewDeps = {}) {
         return;
       }
       if (arg === "hide") {
-        if (activeViewer && activeHandle && typeof activeHandle.setHidden === "function") {
-          activeHandle.unfocus?.();
-          activeHandle.setHidden(true);
-          activeViewer.setFocused?.(false);
-          updateBadge(ctx, lastSnapshot);
-        }
+        if (activeViewer) hideViewer(ctx);
         return;
       }
       if (arg === "split") {
         if (activeViewer && activeMode === "split" && activeHandle?.isHidden?.()) {
-          activeHandle.setHidden(false);
-          activeHandle.focus?.();
-          activeViewer.setFocused?.(true);
-          updateBadge(ctx, lastSnapshot);
+          unhideAndFocus(ctx);
           return;
         }
         await openViewer(ctx, "split");
@@ -401,28 +417,17 @@ export function createDiffViewExtension(deps: DiffViewDeps = {}) {
         return;
       }
       if (arg === "focus") {
-        if (activeViewer) {
-          if (activeHandle?.isHidden?.()) {
-            activeHandle.setHidden(false);
-          }
-          activeHandle?.focus?.();
-          activeViewer.setFocused?.(true);
-          updateBadge(ctx, lastSnapshot);
-        } else {
-          await openViewer(ctx, "split");
-        }
+        if (activeViewer) unhideAndFocus(ctx);
+        else await openViewer(ctx, "split");
         return;
       }
       if (arg === "") {
         if (activeViewer) {
-          if (activeHandle?.isHidden?.()) {
-            activeHandle.setHidden(false);
-            activeHandle.focus?.();
-            activeViewer.setFocused?.(true);
-            updateBadge(ctx, lastSnapshot);
-          } else if (activeMode === "split" && activeHandle && typeof activeHandle.isFocused === "function" && !activeHandle.isFocused()) {
-            activeHandle.focus?.();
-            activeViewer.setFocused?.(true);
+          if (
+            activeHandle?.isHidden?.() ||
+            (activeMode === "split" && activeHandle && typeof activeHandle.isFocused === "function" && !activeHandle.isFocused())
+          ) {
+            unhideAndFocus(ctx);
           } else {
             closeViewer();
           }
@@ -443,25 +448,19 @@ export function createDiffViewExtension(deps: DiffViewDeps = {}) {
       pi.registerShortcut(DEFAULT_HOTKEY, {
         description: "Toggle diff viewer",
         handler: async (ctx: ExtensionContext) => {
-          if (activeViewer) {
-            if (activeHandle?.isHidden?.()) {
-              activeHandle.setHidden(false);
-              activeHandle.focus?.();
-              activeViewer.setFocused?.(true);
-              updateBadge(ctx, lastSnapshot);
-            } else if (activeMode === "split" && activeHandle && typeof activeHandle.isFocused === "function") {
-              if (!activeHandle.isFocused()) {
-                activeHandle.focus?.();
-                activeViewer.setFocused?.(true);
-              } else {
-                activeHandle.unfocus?.();
-                activeViewer.setFocused?.(false);
-              }
+          if (!activeViewer) {
+            await openViewer(ctx, "split");
+          } else if (activeHandle?.isHidden?.()) {
+            unhideAndFocus(ctx);
+          } else if (activeMode === "split" && activeHandle && typeof activeHandle.isFocused === "function") {
+            if (!activeHandle.isFocused()) {
+              unhideAndFocus();
             } else {
-              closeViewer();
+              activeHandle.unfocus?.();
+              activeViewer.setFocused?.(false);
             }
           } else {
-            await openViewer(ctx, "split");
+            closeViewer();
           }
         },
       });

@@ -136,8 +136,13 @@ export async function getRepoSnapshot(cwd: string): Promise<RepoDiffSnapshot> {
     };
   }
 
+  const [branchRes, hasHead, statusRes] = await Promise.all([
+    execGit(cwd, ["branch", "--show-current"]),
+    hasHeadCommit(cwd),
+    execGit(cwd, ["status", "--porcelain=v1", "-z", "-uall"]),
+  ]);
+
   let branch: string | undefined;
-  const branchRes = await execGit(cwd, ["branch", "--show-current"]);
   if (branchRes.ok && branchRes.stdout.trim()) {
     branch = branchRes.stdout.trim();
   } else {
@@ -147,8 +152,6 @@ export async function getRepoSnapshot(cwd: string): Promise<RepoDiffSnapshot> {
     }
   }
 
-  const hasHead = await hasHeadCommit(cwd);
-  const statusRes = await execGit(cwd, ["status", "--porcelain=v1", "-z", "-uall"]);
   const filesMap = parsePorcelainZ(statusRes.ok ? statusRes.stdout : "");
 
   const numstatArgs = hasHead ? ["diff", "HEAD", "--numstat", "-z"] : ["diff", "--cached", "--numstat", "-z"];
@@ -312,49 +315,27 @@ export function parseUnifiedDiff(patch: string, file: ChangedFile, maxLines = DE
   };
 
   const flushPending = (): boolean => {
-    const pairCount = Math.min(pendingDel.length, pendingAdd.length);
-    for (let i = 0; i < pairCount; i++) {
-      const del = pendingDel[i];
-      const add = pendingAdd[i];
-      const { oldSpans, newSpans } = computeWordDiff(del.text, add.text);
-      if (
-        !pushRow({
-          kind: "change",
-          oldLine: del.lineNo,
-          newLine: add.lineNo,
-          oldText: del.text,
-          newText: add.text,
-          oldSpans,
-          newSpans,
-        })
-      ) {
-        pendingDel = [];
-        pendingAdd = [];
-        return false;
+    try {
+      const pairCount = Math.min(pendingDel.length, pendingAdd.length);
+      for (let i = 0; i < pairCount; i++) {
+        const del = pendingDel[i];
+        const add = pendingAdd[i];
+        const { oldSpans, newSpans } = computeWordDiff(del.text, add.text);
+        if (!pushRow({ kind: "change", oldLine: del.lineNo, newLine: add.lineNo, oldText: del.text, newText: add.text, oldSpans, newSpans })) {
+          return false;
+        }
       }
-    }
-
-    for (let i = pairCount; i < pendingDel.length; i++) {
-      const del = pendingDel[i];
-      if (!pushRow({ kind: "del", oldLine: del.lineNo, oldText: del.text })) {
-        pendingDel = [];
-        pendingAdd = [];
-        return false;
+      for (let i = pairCount; i < pendingDel.length; i++) {
+        if (!pushRow({ kind: "del", oldLine: pendingDel[i].lineNo, oldText: pendingDel[i].text })) return false;
       }
-    }
-
-    for (let i = pairCount; i < pendingAdd.length; i++) {
-      const add = pendingAdd[i];
-      if (!pushRow({ kind: "add", newLine: add.lineNo, newText: add.text })) {
-        pendingDel = [];
-        pendingAdd = [];
-        return false;
+      for (let i = pairCount; i < pendingAdd.length; i++) {
+        if (!pushRow({ kind: "add", newLine: pendingAdd[i].lineNo, newText: pendingAdd[i].text })) return false;
       }
+      return true;
+    } finally {
+      pendingDel = [];
+      pendingAdd = [];
     }
-
-    pendingDel = [];
-    pendingAdd = [];
-    return true;
   };
 
   const lines = patch.split(/\r?\n/);

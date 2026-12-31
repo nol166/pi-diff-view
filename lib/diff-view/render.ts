@@ -94,6 +94,37 @@ function highlightSingleLine(
   return clean;
 }
 
+function renderCodeBody(
+  text: string | undefined,
+  spans: readonly WordSpan[] | undefined,
+  spanColor: "success" | "error" | undefined,
+  maxWidth: number,
+  lang: string | undefined,
+  highlightFn: (code: string, lang?: string) => string[],
+  theme: Theme,
+): string {
+  if (maxWidth <= 0) return "";
+  let body = "";
+  if (spans && spans.length > 0 && spanColor) {
+    body = renderSpans(spans, spanColor, theme);
+  } else if (text !== undefined) {
+    body = spanColor
+      ? theme.fg(spanColor, sanitizeText(text))
+      : highlightSingleLine(text, lang, highlightFn);
+  }
+  return clampToWidth(body, maxWidth);
+}
+
+function renderMetaRow(row: DiffRow, width: number, theme: Theme): string | undefined {
+  if (row.kind === "hunk") {
+    return clampToWidth(theme.fg("accent", theme.bold(sanitizeText(row.header ?? ""))), width);
+  }
+  if (row.kind === "info") {
+    return clampToWidth(theme.fg("muted", sanitizeText(row.header ?? row.newText ?? row.oldText ?? "")), width);
+  }
+  return undefined;
+}
+
 function renderSplitRow(
   row: DiffRow,
   width: number,
@@ -104,19 +135,11 @@ function renderSplitRow(
   highlightFn: (code: string, lang?: string) => string[],
   theme: Theme,
 ): string {
+  const meta = renderMetaRow(row, width, theme);
+  if (meta !== undefined) return meta;
+
   const divider = theme.fg("dim", "│");
-
-  if (row.kind === "hunk") {
-    const header = sanitizeText(row.header ?? "");
-    return clampToWidth(theme.fg("accent", theme.bold(header)), width);
-  }
-
-  if (row.kind === "info") {
-    const info = sanitizeText(row.header ?? row.newText ?? row.oldText ?? "");
-    return clampToWidth(theme.fg("muted", info), width);
-  }
-
-  const gutterWidth = numWidth + 2; // "<num><marker> "
+  const gutterWidth = numWidth + 2;
   const leftCodeWidth = Math.max(0, leftWidth - gutterWidth);
   const rightCodeWidth = Math.max(0, rightWidth - gutterWidth);
 
@@ -131,26 +154,9 @@ function renderSplitRow(
     codeWidth: number,
     empty: boolean,
   ): string => {
-    if (empty) {
-      return padToWidth("", halfWidth);
-    }
-    const numStr = theme.fg("muted", formatLineNo(lineNo, numWidth));
-    const markerStr = theme.fg(markerColor, marker);
-    let body = "";
-    if (codeWidth > 0) {
-      if (spans && spans.length > 0 && spanColor) {
-        body = renderSpans(spans, spanColor, theme);
-      } else if (text !== undefined) {
-        const hl = highlightSingleLine(text, lang, highlightFn);
-        if (spanColor) {
-          body = theme.fg(spanColor, sanitizeText(text));
-        } else {
-          body = hl;
-        }
-      }
-      body = clampToWidth(body, codeWidth);
-    }
-    const prefix = numStr + markerStr + (codeWidth > 0 ? " " : "");
+    if (empty) return padToWidth("", halfWidth);
+    const prefix = theme.fg("muted", formatLineNo(lineNo, numWidth)) + theme.fg(markerColor, marker) + (codeWidth > 0 ? " " : "");
+    const body = renderCodeBody(text, spans, spanColor, codeWidth, lang, highlightFn, theme);
     return padToWidth(prefix + body, halfWidth);
   };
 
@@ -187,15 +193,8 @@ function renderUnifiedRow(
   highlightFn: (code: string, lang?: string) => string[],
   theme: Theme,
 ): string[] {
-  if (row.kind === "hunk") {
-    const header = sanitizeText(row.header ?? "");
-    return [clampToWidth(theme.fg("accent", theme.bold(header)), width)];
-  }
-
-  if (row.kind === "info") {
-    const info = sanitizeText(row.header ?? row.newText ?? row.oldText ?? "");
-    return [clampToWidth(theme.fg("muted", info), width)];
-  }
+  const meta = renderMetaRow(row, width, theme);
+  if (meta !== undefined) return [meta];
 
   const compactNums = width < 44;
   const effectiveNumWidth = compactNums ? Math.min(numWidth, 3) : numWidth;
@@ -226,17 +225,7 @@ function renderUnifiedRow(
   ): string => {
     const prefix = formatPrefix(oldLine, newLine, marker, markerColor);
     const bodyWidth = Math.max(0, width - visibleWidth(prefix));
-    let body = "";
-    if (bodyWidth > 0) {
-      if (spans && spans.length > 0 && spanColor) {
-        body = renderSpans(spans, spanColor, theme);
-      } else if (text !== undefined) {
-        body = spanColor
-          ? theme.fg(spanColor, sanitizeText(text))
-          : highlightSingleLine(text, lang, highlightFn);
-      }
-      body = clampToWidth(body, bodyWidth);
-    }
+    const body = renderCodeBody(text, spans, spanColor, bodyWidth, lang, highlightFn, theme);
     return clampToWidth(prefix + body, width);
   };
 
@@ -285,7 +274,7 @@ export function renderDiffPane(diff: FileDiff, options: RenderDiffOptions): stri
     lines.push(clampToWidth(theme.fg("warning", "… diff truncated …"), width));
   }
 
-  return lines.map((line) => clampToWidth(line, width));
+  return lines;
 }
 
 function statusBadge(status: FileStatus): { char: string; color: "success" | "error" | "warning" | "accent" | "muted" } {
