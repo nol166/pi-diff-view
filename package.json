@@ -7,7 +7,7 @@
   "author": "John McCambridge",
   "repository": {
     "type": "git",
-    "url": "https://github.com/nol166/pi-diff-view.git"
+    "url": "git+https://github.com/nol166/pi-diff-view.git"
   },
   "homepage": "https://github.com/nol166/pi-diff-view#readme",
   "bugs": {
