@@ -18,13 +18,19 @@ Uses 100% native pi APIs (`ctx.ui.custom` overlays, `highlightCode`, `getKeybind
 ## Install
 
 ```bash
+pi install npm:pi-diff-view
+```
+
+Or install directly from GitHub:
+
+```bash
 pi install git:https://github.com/nol166/pi-diff-view.git
 ```
 
 Or try it for a single session without installing:
 
 ```bash
-pi -e git:https://github.com/nol166/pi-diff-view.git
+pi -e npm:pi-diff-view
 ```
 
 ## Commands

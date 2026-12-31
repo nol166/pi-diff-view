@@ -17,3 +17,5 @@ jobs:
         run: npm install --no-save @earendil-works/pi-coding-agent @earendil-works/pi-tui
       - name: Run tests
         run: npm test
+      - name: Verify package tarball
+        run: npm pack --dry-run

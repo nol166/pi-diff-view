@@ -4,6 +4,7 @@
   "description": "Native in-TUI git diff viewer for pi with live split overlay, drag-to-resize, and syntax highlighting",
   "type": "module",
   "license": "MIT",
+  "author": "John McCambridge",
   "repository": {
     "type": "git",
     "url": "https://github.com/nol166/pi-diff-view.git"
@@ -24,12 +25,11 @@
     "extensions": [
       "./extensions/diff-view.ts"
     ],
-    "image": "./docs/screenshot.png"
+    "image": "https://raw.githubusercontent.com/nol166/pi-diff-view/main/docs/screenshot.png"
   },
   "files": [
     "extensions",
     "lib",
-    "docs",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
